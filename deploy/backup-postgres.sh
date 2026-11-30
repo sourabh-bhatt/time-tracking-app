@@ -12,13 +12,28 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-# Load AWS_S3_BUCKET / AWS_S3_PREFIX and the compose variables.
-set -a
-# shellcheck disable=SC1091
-source ./deploy/.env.prod
-set +a
+# Read only the variables this script needs. Sourcing the whole file would run
+# values containing spaces (e.g. TRACKING_TIME_LABEL=Eastern Time) as commands.
+ENV_FILE="${ENV_FILE:-./deploy/.env.prod}"
+read_env() {
+    grep -E "^$1=" "$ENV_FILE" | head -1 | cut -d= -f2- || true
+}
+
+AWS_S3_BUCKET="$(read_env AWS_S3_BUCKET)"
+AWS_S3_PREFIX="$(read_env AWS_S3_PREFIX)"
+AWS_S3_PREFIX="${AWS_S3_PREFIX:-time-tracker}"
+export AWS_S3_BUCKET AWS_S3_PREFIX
+
+# The instance role (AmazonLightsailInstanceRole) has no S3 access, so the
+# scoped IAM user keys from the env file are used for the upload.
+AWS_ACCESS_KEY_ID="$(read_env AWS_ACCESS_KEY_ID)"
+AWS_SECRET_ACCESS_KEY="$(read_env AWS_SECRET_ACCESS_KEY)"
+AWS_REGION="$(read_env AWS_REGION)"
+AWS_REGION="${AWS_REGION:-us-east-1}"
+export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_REGION
 
 : "${AWS_S3_BUCKET:?AWS_S3_BUCKET is not set in deploy/.env.prod}"
+: "${AWS_ACCESS_KEY_ID:?AWS_ACCESS_KEY_ID is not set in deploy/.env.prod}"
 BACKUP_DIR="${BACKUP_DIR:-/var/backups/tracker}"
 RETENTION_DAYS="${RETENTION_DAYS:-14}"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
