@@ -47,3 +47,7 @@ start-*.command
 build-prayash-linux.sh
 install-prayash-linux-launcher.sh
 setup-windows-firewall.*
+
+# Never send the deployment SSH key into a build context.
+sshkey/
+*.pem

@@ -57,6 +57,7 @@ services:
       NO_REDOC: "True"
       NO_OPENAPI: "True"
       PRISMA_BINARY_CACHE_DIR: /tmp/prisma-cache
+      PYTHONUNBUFFERED: "1"
       XDG_CACHE_HOME: /tmp
     volumes:
       - ./deploy/litellm-config.yaml:/app/config.yaml:ro
