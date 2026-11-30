@@ -2,6 +2,10 @@
 
 Run the desktop app with `npm start`. Run the dashboard with `npm run dev`.
 
+Production is a single Ubuntu EC2 instance behind the existing host nginx
+(gitea/excalidraw/crm): see [deploy/README.md](deploy/README.md) for the
+docker-compose stack, vhost templates and runbook.
+
 Windows screenshots use Electron's built-in screen capture API and stay in memory
 until uploaded. The old `screenshot-desktop` Windows helper compiled an executable
 under `%TEMP%`; Device Guard began blocking it on November 16, 2026. The new
@@ -32,12 +36,51 @@ the existing storage settings. New Windows and electron-builder packages exclude
 secrets. Build the portable Windows app with `npm run build:portable-win`; the
 existing launchers will use that output after the running app is closed.
 
-**Windows launch requirement:** the unsigned November 17 portable EXE is blocked
-by Smart App Control. Portable release builds now require a trusted signing identity and
-verify Windows binary signatures. No identity is configured yet, so a working
-signed standalone release is still pending. See [Windows signing setup](docs/windows-signing.md).
-Use `npm run build:portable-win:dev` only for an explicitly unsigned development
-artifact; it is placed in a separate folder and may also be blocked by Windows.
+**Windows launch requirement:** Windows Smart App Control blocks executables whose
+publisher it cannot verify. Packaging a Windows build rewrites the app executable
+(product name, version, icon), which turns the trusted Electron runtime into a new,
+unsigned binary ("An Application Control policy has blocked this file"). That is
+application control, not Windows Firewall, and can look like the app being
+"stopped by Windows security". Keep Windows security enabled. The Windows build now
+keeps its launcher (`Time Tracker.exe`) byte-identical to the Electron runtime that
+Windows already trusts, so the packaged app starts normally. `start-*.bat` calls
+`scripts/launch-tracker.js`, which repairs an existing repackaged build in place,
+skips candidates Smart App Control would block, avoids a second copy when the app is
+already running, and falls back to the `node_modules` Electron runtime. Repair a
+build manually with `npm run repair:win-runtime`; add `--no-repair` to skip the
+automatic repair. A signed release is still required to distribute a standalone EXE
+with a verified publisher; see [Windows signing setup](docs/windows-signing.md). Use
+`npm run build:portable-win:dev` only for an explicitly unsigned development
+artifact; it is placed in a separate folder and is repaired the same way.
+
+### Windows Firewall and screenshot uploads
+
+Windows Firewall allows outbound HTTPS by default, but restrictive policy, a
+proxy or a dropped connection can still stop an S3 upload. The desktop now:
+
+- checks the S3 endpoint at startup (`lib/s3-health.js`) and logs whether the
+  block is network/firewall or IAM;
+- bounds every S3 request with connection/request timeouts and retries
+  (`lib/s3-storage.js`);
+- writes any screenshot that cannot be uploaded to
+  `%APPDATA%\employee-monitor\pending-uploads` and retries every minute, also at
+  startup, login and tracking start (`lib/upload-queue.js`). Capture and tracking
+  never stop because of an upload failure; files are removed after a successful
+  upload and the local queue keeps at most 200 screenshots.
+
+To allow the tracker through Windows Firewall explicitly while keeping Windows
+security enabled, right-click `setup-windows-firewall.bat` and choose **Run as
+administrator**, or run these from an elevated PowerShell:
+
+```powershell
+npm run firewall:allow
+npm run firewall:check
+```
+
+The rules cover every tracker executable present in this checkout (portable app,
+installed app, Electron runtime and Node.js) for outbound traffic on all firewall
+profiles. No inbound rule is added because the tracker does not accept incoming
+connections; only the S3 upload path needs outbound HTTPS.
 
 **Remaining architecture risk:** the desktop still accesses S3 directly. Anyone
 who receives its AWS credentials can exercise the IAM permissions attached to
@@ -55,8 +98,16 @@ you control; changing the response header cannot revoke an already cached copy.
 
 Verification:
 
-- `npm test`: capture failure cases, session forgery/tampering/expiry, login,
+- `npm test`: capture failure cases, local upload queue retry/spool behavior, S3
+  reachability classification, session forgery/tampering/expiry, login,
   screenshot access and cache headers, and server-action authorization.
+- `npm run firewall:check`: reports whether the tracker Firewall allow rules are
+  present (add them with `npm run firewall:allow` from an elevated shell).
+- `npm run verify:s3`: checks DNS/TCP/TLS reachability to the configured bucket
+  endpoint and identifies a firewall/network block.
+- `npm run verify:capture-upload`: captures the screen in memory, uploads it
+  through the real S3 log path, reads the image back, then deletes the
+  verification log without adding tracked time.
 - `npm run verify:desktop`: captures one image in memory, checks the native input
   hook, and exercises the isolated renderer and screenshot preview. It uploads
   nothing and records no tracked time.

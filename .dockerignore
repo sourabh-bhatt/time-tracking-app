@@ -1,0 +1,49 @@
+# Build context for the dashboard image only. Keep this small: the Electron
+# output folders contain a full Chromium runtime and a Linux build on a 1 GB
+# instance will fail on disk or memory before Next.js even starts.
+.git
+.gitignore
+.vercel
+.vercelignore
+node_modules
+.next
+out
+dist
+portable-dist
+portable-dev-dist
+coverage
+tests
+docs
+litellm
+deploy
+
+# Local secrets never enter the image. Runtime config comes from the
+# environment (docker compose env_file), not from files baked into the image.
+.env
+.env.*
+!.env.example
+.env.desktop
+
+# Local scratch/backup artefacts
+*.tsbuildinfo
+next-env.d.ts
+build-log.txt
+debug-output.txt
+debug-sheets.ts
+november-*.json
+*.pfx
+*.p12
+*.pem
+
+# Desktop-only sources
+main.js
+preload.js
+renderer.js
+index.html
+styles.css
+start-*.sh
+start-*.bat
+start-*.command
+build-prayash-linux.sh
+install-prayash-linux-launcher.sh
+setup-windows-firewall.*

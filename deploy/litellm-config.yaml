@@ -1,0 +1,14 @@
+# LiteLLM model configuration for the Docker deployment.
+#
+# The DeepSeek key is read from the environment, so it never lives in this file.
+# Provider keys added later through the Admin UI are stored encrypted in
+# Postgres using LITELLM_SALT_KEY.
+model_list:
+  - model_name: deepseek-v4-flash
+    litellm_params:
+      model: deepseek/deepseek-v4-flash
+      api_key: os.environ/DEEPSEEK_API_KEY
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  store_model_in_db: true

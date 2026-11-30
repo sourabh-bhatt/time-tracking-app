@@ -1,0 +1,101 @@
+# Production stack for the Ubuntu EC2 instance.
+#
+# This host ALREADY runs nginx on 80/443 for gitea/excalidraw/crm. These
+# containers therefore publish only on 127.0.0.1; the host nginx vhosts in
+# deploy/nginx/ terminate TLS and proxy to them. Nothing here competes with
+# nginx for ports 80/443.
+#
+# Usage on the server (from the repository root). `--env-file` is required so
+# Compose can interpolate ${POSTGRES_PASSWORD}, ${LITELLM_IMAGE} and the ports:
+#   docker compose --env-file deploy/.env.prod -f docker-compose.prod.yml up -d
+#
+# All settings live in deploy/.env.prod (see deploy/.env.prod.example).
+
+name: tracker-stack
+
+services:
+  tracker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: tracker-app:latest
+    restart: unless-stopped
+    env_file:
+      - ./deploy/.env.prod
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      HOSTNAME: "0.0.0.0"
+      # AWS credentials are NOT set here on purpose: the instance IAM role
+      # supplies them through the default provider chain in lib/s3-storage.js.
+    # Loopback only: host nginx proxies resources.blueskyonline.org here.
+    # Change TRACKER_PORT if 3100 is already taken on this box.
+    ports:
+      - "127.0.0.1:${TRACKER_PORT:-3100}:3000"
+    logging: &default_logging
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  litellm:
+    image: ${LITELLM_IMAGE:-docker.litellm.ai/berriai/litellm:latest}
+    restart: unless-stopped
+    command:
+      - "--config"
+      - "/app/config.yaml"
+      - "--port"
+      - "4000"
+    env_file:
+      - ./deploy/.env.prod
+    environment:
+      DATABASE_URL: postgresql://litellm:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in deploy/.env.prod}@db:5432/litellm
+      STORE_MODEL_IN_DB: "True"
+      # Same hardening as the previous Vercel entry point: keep schema/docs off
+      # an internet-facing gateway.
+      NO_DOCS: "True"
+      NO_REDOC: "True"
+      NO_OPENAPI: "True"
+      PRISMA_BINARY_CACHE_DIR: /tmp/prisma-cache
+      XDG_CACHE_HOME: /tmp
+    volumes:
+      - ./deploy/litellm-config.yaml:/app/config.yaml:ro
+    # Loopback only: host nginx proxies litellm.blueskyonline.org here.
+    # Change LLM_PORT if 4100 is already taken on this box.
+    ports:
+      - "127.0.0.1:${LLM_PORT:-4100}:4000"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - "CMD"
+        - "python"
+        - "-c"
+        - "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:4000/health/liveliness', timeout=5).status == 200 else 1)"
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 90s
+    logging: *default_logging
+
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in deploy/.env.prod}
+      POSTGRES_DB: litellm
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    # No ports section: the database is reachable only from the Docker network.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U litellm -d litellm"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    logging: *default_logging
+
+volumes:
+  postgres_data:
+

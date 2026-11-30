@@ -7,6 +7,9 @@ const fs = require('fs');
 const { pathToFileURL } = require('url');
 const screenshot = require('screenshot-desktop');
 const { captureWindowsScreenshot } = require('./lib/windows-capture');
+const { checkS3Reachability } = require('./lib/s3-health');
+const { createUploadQueue } = require('./lib/upload-queue');
+const { resolveDashboardBaseUrl } = require('./lib/dashboard-url');
 const { promisify } = require('util');
 const {
     IDLE_THRESHOLD_SECONDS,
@@ -25,6 +28,12 @@ const {
 
 const ON_CALL_CHECKIN_INTERVAL_MS = (process.env.ON_CALL_CHECKIN_MINUTES ? Number(process.env.ON_CALL_CHECKIN_MINUTES) : 30) * 60 * 1000;
 const ON_CALL_GRACE_PERIOD_MS = (process.env.ON_CALL_GRACE_MINUTES ? Number(process.env.ON_CALL_GRACE_MINUTES) : 5) * 60 * 1000;
+
+// Dashboard the tray app links to ("View diary"). DASHBOARD_BASE_URL in
+// .env.desktop overrides the default; see lib/dashboard-url.js for the rules.
+function getDashboardBaseUrl() {
+    return resolveDashboardBaseUrl(process.env.DASHBOARD_BASE_URL);
+}
 
 let mainWindow;
 let intervalId;
@@ -57,11 +66,17 @@ let uIOhook = null;
 let inputMonitoringLoadAttempted = false;
 let linuxInputProcess = null;
 let systemIdleErrorLogged = false;
+let uploadQueue = null;
+let uploadQueueFlushInFlight = false;
+let uploadQueueIntervalId = null;
+let lastStorageWarningAt = 0;
 const execFileAsync = promisify(execFile);
 
 const INTERVAL_MS = 10 * 60 * 1000;
 const HEARTBEAT_INTERVAL_MS = 30 * 1000;
 const STATUS_INTERVAL_MS = 1000;
+const STORAGE_RETRY_INTERVAL_MS = 60 * 1000;
+const STORAGE_WARNING_INTERVAL_MS = 15 * 60 * 1000;
 const IDLE_THRESHOLD_MS = IDLE_THRESHOLD_SECONDS * 1000;
 const MIN_RANDOM_CAPTURE_DELAY_MS = 30 * 1000;
 const MAX_RANDOM_CAPTURE_DELAY_MS = INTERVAL_MS - (30 * 1000);
@@ -107,6 +122,171 @@ function writeStartupLog(message) {
 
 function logToFile(message) {
     writeStartupLog(message);
+}
+
+function getS3TargetConfig() {
+    return {
+        bucket: process.env.AWS_S3_BUCKET || '',
+        region: process.env.AWS_REGION || '',
+    };
+}
+
+function getUploadQueue() {
+    if (!uploadQueue) {
+        uploadQueue = createUploadQueue({
+            directory: path.join(app.getPath('userData'), 'pending-uploads'),
+            logger: logToFile,
+        });
+    }
+
+    return uploadQueue;
+}
+
+async function checkStorageReachability() {
+    try {
+        return await checkS3Reachability(getS3TargetConfig());
+    } catch (error) {
+        return { reachable: false, host: null, error: error.message };
+    }
+}
+
+function formatStorageBlockDetail(reachability) {
+    if (!reachability.host) {
+        return reachability.error || 'S3 storage configuration is missing.';
+    }
+
+    return `Unable to reach ${reachability.host}: ${reachability.error || 'network or firewall block'}. `
+        + 'Run setup-windows-firewall.bat as administrator and confirm network access to S3.';
+}
+
+async function notifyStorageBlock(reason, error) {
+    const reachability = await checkStorageReachability();
+    const detail = reachability.reachable
+        ? `S3 is reachable but the upload failed (${error?.message || 'unknown error'}). Check the employee IAM permissions and storage configuration.`
+        : formatStorageBlockDetail(reachability);
+
+    logToFile(`Storage check (${reason}): ${detail}`);
+
+    if (!mainWindow || mainWindow.isDestroyed()) {
+        return { blocked: !reachability.reachable, detail };
+    }
+
+    const now = Date.now();
+    if (now - lastStorageWarningAt < STORAGE_WARNING_INTERVAL_MS) {
+        return { blocked: !reachability.reachable, detail };
+    }
+
+    lastStorageWarningAt = now;
+    mainWindow.webContents.send('show-notification', {
+        title: reachability.reachable ? 'S3 Upload Failed' : 'S3 Blocked by Network/Firewall',
+        body: detail,
+    });
+
+    return { blocked: !reachability.reachable, detail };
+}
+
+async function queueScreenshotForRetry(record, storageError) {
+    const queued = await getUploadQueue().enqueue(record);
+    const reachability = await checkStorageReachability();
+    const blocked = !reachability.reachable;
+
+    logToFile(`Screenshot ${queued.id} stored in the local upload queue: ${storageError.message}`);
+    logToFile(blocked
+        ? `S3 unreachable while queueing: ${reachability.error || 'network or firewall block'}`
+        : 'S3 is reachable; the queued upload will be retried automatically.');
+
+    if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('new-screenshot', {
+            _id: queued.id,
+            timestamp: record.timestamp,
+            image: `data:image/png;base64,${record.imageBuffer.toString('base64')}`,
+            type: record.type,
+            pendingUpload: true,
+        });
+        mainWindow.webContents.send('show-notification', {
+            title: 'Screenshot Saved Locally',
+            body: blocked
+                ? 'Windows Firewall/network is blocking S3. The screenshot is stored on this PC and will upload automatically. If this repeats, run setup-windows-firewall.bat as administrator.'
+                : 'The S3 upload failed, so the screenshot is stored on this PC and will upload automatically shortly.',
+        });
+    }
+
+    return queued;
+}
+
+async function flushPendingUploads(reason = 'retry-timer') {
+    if (uploadQueueFlushInFlight) {
+        return { uploaded: 0, remaining: 0 };
+    }
+
+    const queue = getUploadQueue();
+    uploadQueueFlushInFlight = true;
+
+    try {
+        const pending = await queue.list();
+        if (pending.length === 0) {
+            return { uploaded: 0, remaining: 0 };
+        }
+
+        const result = await queue.flush(async (item) => {
+            // If a previous attempt uploaded the record but failed to delete the
+            // local copy, skip the re-upload so the time count cannot double.
+            const existing = await getLogById(item.id);
+            if (existing) {
+                logToFile(`Queued screenshot ${item.id} was already uploaded; removing the local copy.`);
+                return;
+            }
+
+            await saveLogEntry({
+                id: item.id,
+                userId: item.userId,
+                timestamp: new Date(item.timestamp),
+                imageBuffer: item.imageBuffer,
+                activity: item.activity,
+                memo: item.memo,
+                project: item.project,
+                client: item.client,
+                type: item.type,
+                countsTowardTime: Boolean(item.countsTowardTime),
+            });
+        });
+
+        if (result.uploaded > 0) {
+            logToFile(`Uploaded ${result.uploaded} queued screenshot(s) to S3 (${reason}).`);
+            const uploadedItems = pending.slice(0, result.uploaded);
+            if (currentUserId && uploadedItems.some((item) => item.userId === currentUserId)) {
+                await fetchStats(currentUserId);
+            }
+
+            if (mainWindow && !mainWindow.isDestroyed()) {
+                mainWindow.webContents.send('show-notification', {
+                    title: 'Queued Screenshots Uploaded',
+                    body: `${result.uploaded} screenshot(s) waiting locally are now saved to S3.`,
+                });
+            }
+        }
+
+        if (result.error) {
+            logToFile(`Queued screenshot upload failed (${reason}): ${result.error.message}`);
+            await notifyStorageBlock(`queue-${reason}`, result.error);
+        }
+
+        return result;
+    } finally {
+        uploadQueueFlushInFlight = false;
+    }
+}
+
+function ensureUploadQueueLoop() {
+    if (uploadQueueIntervalId) {
+        return;
+    }
+
+    uploadQueueIntervalId = setInterval(() => {
+        flushPendingUploads('retry-timer').catch((error) => {
+            logToFile(`Queued upload retry failed: ${error.message}`);
+        });
+    }, STORAGE_RETRY_INTERVAL_MS);
 }
 
 function toIso(value) {
@@ -205,6 +385,7 @@ function sendTrackingConfig() {
         trackingTimeLabel: TRACKING_TIME_LABEL,
         idleThresholdSeconds: IDLE_THRESHOLD_SECONDS,
         onCall,
+        dashboardBaseUrl: getDashboardBaseUrl(),
     });
 }
 
@@ -881,7 +1062,7 @@ async function captureAndLog(type = 'auto', options = {}) {
         }
 
         const timestamp = new Date();
-        const savedLog = await saveLogEntry({
+        const record = {
             userId: captureUserId,
             timestamp,
             imageBuffer: imgBuffer,
@@ -891,7 +1072,44 @@ async function captureAndLog(type = 'auto', options = {}) {
             client: 'Time Tracker',
             type,
             countsTowardTime: Boolean(options.countsTowardTime),
-        });
+        };
+
+        let savedLog;
+        try {
+            savedLog = await saveLogEntry(record);
+        } catch (storageError) {
+            console.error('Screenshot storage failed:', storageError);
+            logToFile(`Screenshot storage failed: ${storageError.message}`);
+
+            try {
+                // Keep tracking and capture running even when a firewall, proxy
+                // or outage blocks S3; the retry loop uploads this file later.
+                const queued = await queueScreenshotForRetry(record, storageError);
+                resetActivityCounters();
+                return {
+                    _id: queued.id,
+                    userId: captureUserId,
+                    timestamp,
+                    activity: record.activity,
+                    memo: record.memo,
+                    project: record.project,
+                    client: record.client,
+                    type,
+                    countsTowardTime: record.countsTowardTime,
+                    pendingUpload: true,
+                };
+            } catch (queueError) {
+                console.error('Local upload queue failed:', queueError);
+                logToFile(`Local upload queue failed: ${queueError.message}`);
+                if (mainWindow && !mainWindow.isDestroyed()) {
+                    mainWindow.webContents.send('show-notification', {
+                        title: 'Screenshot Save Failed',
+                        body: 'The screen was captured, but neither S3 nor the local upload queue accepted it. Check disk space and storage configuration.',
+                    });
+                }
+                return null;
+            }
+        }
 
         if (currentUserId !== captureUserId || trackingStartedAt !== captureSession) return savedLog;
         await fetchStats(currentUserId);
@@ -919,11 +1137,11 @@ async function captureAndLog(type = 'auto', options = {}) {
         return savedLog;
     } catch (error) {
         console.error('Error capturing/logging:', error);
-        logToFile(`Screenshot storage failed: ${error.message}`);
+        logToFile(`Capture cycle failed: ${error.message}`);
         if (mainWindow && !mainWindow.isDestroyed()) {
             mainWindow.webContents.send('show-notification', {
-                title: 'Screenshot Save Failed',
-                body: 'The screen was captured, but saving failed. Check your connection and storage configuration.',
+                title: 'Screenshot Error',
+                body: 'The capture cycle failed unexpectedly. Tracking will continue and the next screenshot will retry.',
             });
         }
         return null;
@@ -1067,6 +1285,9 @@ onRendererMessage('user-login', async (event, userId) => {
 
     await fetchStats(currentUserId);
     await fetchFlags(currentUserId);
+    await flushPendingUploads('login').catch((error) => {
+        logToFile(`Queued upload flush after login failed: ${error.message}`);
+    });
 });
 
 onRendererMessage('update-memo', (_event, memo) => {
@@ -1100,6 +1321,9 @@ onRendererMessage('start-tracking', async () => {
         startOnCallCheckinCycle();
     }
     startRandomCycle();
+    await flushPendingUploads('tracking-started').catch((error) => {
+        logToFile(`Queued upload flush at tracking start failed: ${error.message}`);
+    });
 });
 
 onRendererMessage('stop-tracking', async () => {
@@ -1182,8 +1406,14 @@ onRendererMessage('update-manual-earnings', async (event, data) => {
 
 onRendererMessage('open-external', (_event, url) => {
     if (typeof url !== 'string') return;
-    const target = new URL(url);
-    if (target.origin !== 'https://time-tracking-app-two-nu.vercel.app' || target.pathname !== '/diary') return;
+    let target;
+    try {
+        target = new URL(url);
+    } catch {
+        return;
+    }
+    // Only the configured dashboard origin may be opened from the renderer.
+    if (target.origin !== getDashboardBaseUrl() || target.pathname !== '/diary') return;
     return shell.openExternal(target.href);
 });
 
@@ -1192,6 +1422,20 @@ app.on('ready', async () => {
     createWindow();
     ensureStatusLoop();
     ensureHeartbeatLoop();
+    ensureUploadQueueLoop();
+
+    try {
+        const reachability = await checkStorageReachability();
+        writeStartupLog(reachability.reachable
+            ? `S3 endpoint reachable (HTTP ${reachability.statusCode ?? 'n/a'}): ${reachability.host}.`
+            : `S3 endpoint unreachable: ${formatStorageBlockDetail(reachability)}`);
+    } catch (error) {
+        writeStartupLog(`S3 reachability check failed: ${error.message}`);
+    }
+
+    flushPendingUploads('startup').catch((error) => {
+        logToFile(`Queued upload flush at startup failed: ${error.message}`);
+    });
 
     try {
         setupInputMonitoring();
@@ -1231,6 +1475,11 @@ app.on('will-quit', () => {
     }
 
     clearTrackingSchedule();
+
+    if (uploadQueueIntervalId) {
+        clearInterval(uploadQueueIntervalId);
+        uploadQueueIntervalId = null;
+    }
 
     if (heartbeatIntervalId) {
         clearInterval(heartbeatIntervalId);

@@ -46,6 +46,9 @@ let isTracking = false;
 let trackingTimeZone = 'America/New_York';
 let trackingTimeLabel = 'Eastern Time';
 let idleThresholdSeconds = 900;
+// Kept in sync by the 'tracking-config' message from main.js. DASHBOARD_BASE_URL
+// in .env.desktop changes it; the old deployment URL is the fallback.
+let dashboardBaseUrl = 'https://time-tracking-app-two-nu.vercel.app';
 let isOnCall = false;
 let knownFlagIds = new Set();
 let hasAutoLoggedEnvUser = false;
@@ -283,6 +286,7 @@ ipcRenderer.on('tracking-config', (_event, config) => {
     trackingTimeZone = config.trackingTimeZone || trackingTimeZone;
     trackingTimeLabel = config.trackingTimeLabel || trackingTimeLabel;
     idleThresholdSeconds = Number(config.idleThresholdSeconds || idleThresholdSeconds);
+    dashboardBaseUrl = config.dashboardBaseUrl || dashboardBaseUrl;
     isOnCall = Boolean(config.onCall);
     if (onCallToggle) {
         onCallToggle.checked = isOnCall;
@@ -307,7 +311,7 @@ window.login = (userId) => {
 };
 
 window.openDiary = () => {
-    const url = `https://time-tracking-app-two-nu.vercel.app/diary?user=${currentUser}`;
+    const url = `${dashboardBaseUrl}/diary?user=${encodeURIComponent(currentUser || '')}`;
     ipcRenderer.send('open-external', url);
 };
 
