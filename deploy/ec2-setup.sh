@@ -48,6 +48,25 @@ else
     apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
 fi
 
+# Ubuntu's `docker.io` package does NOT include the Compose v2 plugin, so an
+# instance that already has docker may still lack `docker compose`. Without
+# this the stack cannot start at all.
+if docker compose version >/dev/null 2>&1; then
+    echo "docker compose available: $(docker compose version --short 2>/dev/null || echo ok)"
+else
+    echo "installing the Docker Compose v2 plugin"
+    apt-get update
+    if ! apt-get install -y docker-compose-v2 2>/dev/null; then
+        if ! apt-get install -y docker-compose-plugin 2>/dev/null; then
+            echo "ERROR: could not install the Compose v2 plugin." >&2
+            echo "Install it manually, then re-run:" >&2
+            echo "  sudo apt-get install -y docker-compose-v2" >&2
+            exit 1
+        fi
+    fi
+    docker compose version
+fi
+
 # The stack runs four containers on 1 GB; keep Docker's own log files bounded
 # (docker-compose.prod.yml also sets per-service limits).
 mkdir -p /etc/docker
