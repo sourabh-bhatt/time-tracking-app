@@ -1,0 +1,8 @@
+# Deployment files must keep LF endings: bash scripts with CRLF fail on Linux
+# with $'\\r': command not found.
+*.sh      text eol=lf
+*.yml     text eol=lf
+*.yaml    text eol=lf
+Dockerfile text eol=lf
+.dockerignore text eol=lf
+deploy/** text eol=lf
