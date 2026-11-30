@@ -22,14 +22,28 @@ app only.
 
 ## 0. What you need before starting
 
-1. **Elastic IP.** Confirm `34.200.211.37` is allocated as an Elastic IP and
-   associated with the instance. A plain dynamic public IP changes on
-   stop/start and breaks DNS and certificates.
-2. **Security group.** Inbound `443` and `80` from `0.0.0.0/0`; `22` from your
-   IP only. Do **not** open `3000` or `4000` — those are internal.
-3. **IAM role on the instance.** The dashboard reads S3 with the default AWS
-   credential chain (`getS3Client()` sets no explicit keys), so no static keys
-   belong on the server. Attach a role with an inline policy like:
+1. **Static IP.** Confirm `34.200.211.37` is attached as a Lightsail **Static
+   IP**. A plain dynamic public IP changes on stop/start and breaks DNS and
+   certificates.
+2. **Lightsail firewall.** Inbound `443` and `80` open to `0.0.0.0/0`. For
+   `22`, note that the console's **browser SSH only works when SSH is allowed
+   from "Any IPv4 address"** — restricting it to your own IP means you must use
+   your own SSH client with the downloaded key. Do **not** open `3000`, `3100`,
+   `4000` or `4100`; those stay on loopback.
+
+3. **AWS credentials for S3 (Lightsail-specific).** Lightsail attaches
+   `AmazonLightsailInstanceRole` to every instance, but **that role has no S3
+   permissions and you cannot attach policies to it**. Pointing
+   `getS3Client()` at the default credential chain therefore produces
+   `AccessDenied` on every page. Put a scoped IAM user's keys in
+   `deploy/.env.prod` instead (the same keys the Vercel deployment used):
+
+   ```bash
+   AWS_ACCESS_KEY_ID=...
+   AWS_SECRET_ACCESS_KEY=...
+   ```
+
+   Give that user only what it needs:
 
    ```json
    {
@@ -50,14 +64,13 @@ app only.
    }
    ```
 
-   Add `AmazonSSMManagedInstanceCore` if you want Session Manager instead of
-   SSH. For the nightly database backup, also allow `s3:PutObject` on
-   `time-tracker/backups/*`.
-4. **DNS.** Add `A` records for `resources.blueskyonline.org` and
-   `litellm.blueskyonline.org` pointing at the Elastic IP. Both are currently
-   NXDOMAIN (there is no wildcard record), so they must be created before
-   certbot can issue certificates. The existing `gitea.` / `excalidraw.` /
-   `crm.` records are untouched.
+4. **DNS.** In Route 53 → hosted zone `blueskyonline.org` → **Create record**,
+   add `A` records for `resources` and `litellm` pointing at the Static IP
+   (`34.200.211.37`, TTL 300). Both names are currently NXDOMAIN (there is no
+   wildcard record), so they must be created before certbot can issue
+   certificates. `gitea.` and `excalidraw.` are A records to the same IP;
+   `crm.` is a CNAME to a Lightsail container service and is unrelated.
+
 
 
 ## 1. Preflight, then prepare the host (once)
@@ -139,11 +152,23 @@ employees' `.env.desktop`.
 > verification URLs. The manual steps below are exactly what it runs — kept
 > here for reference and for partial re-runs.
 
-Total RAM is the real constraint, so build the image **off the instance**:
+Total RAM is the real constraint, so build the image **off the instance**.
+
+On Windows (PowerShell, Docker Desktop running, and the Lightsail default key
+downloaded from *Lightsail → Account → SSH keys*):
+
+```powershell
+# once: Windows refuses to use a key with open permissions
+icacls "$env:USERPROFILE\.ssh\lightsail.pem" /inheritance:r /grant:r "$($env:USERNAME):(R)"
+
+.\deploy\push-image.ps1 -RemoteHost ubuntu@34.200.211.37 `
+    -KeyPath "$env:USERPROFILE\.ssh\lightsail.pem"
+```
+
+On macOS/Linux:
 
 ```bash
-# on your workstation, from the repository root
-./deploy/push-image.sh ubuntu@34.200.211.37 /opt/tracker-app
+SSH_KEY=~/.ssh/lightsail.pem ./deploy/push-image.sh ubuntu@34.200.211.37 /opt/tracker-app
 ```
 
 Then on the server:
@@ -240,9 +265,9 @@ sudo crontab -e
 
 The script dumps the LiteLLM database to
 `s3://$AWS_S3_BUCKET/$AWS_S3_PREFIX/backups/litellm/` and keeps 14 days
-locally. Also enable **EBS snapshot schedules** in the EC2 console (daily,
-7-day retention) — that covers `/etc/nginx`, the certbot certificates, the
-compose files and the Postgres volume on disk.
+locally. Also enable Lightsail **automatic snapshots** for the instance (daily)
+— that covers `/etc/nginx`, the certbot certificates, the compose files and the
+Postgres volume on disk.
 
 
 Dashboard data itself needs no new backup: it already lives in S3 and Google
@@ -301,8 +326,10 @@ keys already stored in Postgres, so rotating it makes them unreadable.
 
 ## 9. Sizing and resource notes
 
-This is no longer a quiet 1 GB box: Gitea, Excalidraw and a Next.js CRM are
-already on it. Measure before you add four containers:
+This box already runs **Gitea**, and nginx also serves the static Excalidraw
+build. The CRM is *not* here — `crm.blueskyonline.org` is a CNAME to a Lightsail
+container service, so it uses a different machine's memory. Measure before you
+add three containers:
 
 ```bash
 free -m
@@ -314,27 +341,30 @@ ps aux --sort=-rss | head -15    # if they are systemd services
 |---|---|
 | Gitea | ~120–200 MB |
 | Excalidraw (static files via nginx) | ~0 (served by nginx) |
-| CRM (Next.js) | ~200–350 MB |
-| **existing subtotal** | **~350–550 MB** |
+| **existing subtotal** | **~120–200 MB** |
 | tracker (Next standalone) | ~180–250 MB |
 | litellm (Python + Prisma) | ~350–500 MB |
 | postgres | ~80–120 MB |
-| **new subtotal** | **~600–850 MB** |
+| **new subtotal** | **~610–870 MB** |
 
-Roughly 950 MB – 1.4 GB combined, before page cache, nginx, and the OS. **On a
-1 GB instance this will swap constantly**, which makes the dashboard sluggish
-and can make LiteLLM's health check flap.
+Roughly 750 MB – 1.05 GB combined, before page cache, nginx and the OS. On a
+1 GB instance that is right at the edge: it will work with the swapfile, but
+LiteLLM's health check can flap and the dashboard will feel slow under load.
 
 Recommendations, in order:
 
-1. Resize to `t3.small` (2 GB) or `t3.medium` (4 GB) before adding this stack.
-   `t3.small` is ~$15/month and is the pragmatic choice for four services.
+1. If `free -m` shows under ~300 MB available, resize first. Lightsail cannot
+   change a plan in place: instance → **Snapshots** → Create snapshot →
+   Snapshots → *Create new instance* from it → choose the **2 GB plan** →
+   reattach the Static IP. ~$12/month.
 2. Until then, the 2 GB swapfile from `deploy/ec2-setup.sh` keeps the box alive
    — it is a crash guard, not a performance plan.
-3. If you cannot resize, run LiteLLM + Postgres on a second small instance and
-   point nginx at it, keeping only the tracker here.
-4. The tracker container is stateless, so it can move to ECS/Fargate or
-   App Runner later without touching S3 or the desktop apps.
+3. If you cannot resize, run LiteLLM + Postgres on a second small instance (or
+   a Lightsail container service) and point the `litellm` vhost at it, keeping
+   only the tracker here.
+4. The tracker container is stateless, so it can move elsewhere later without
+   touching S3 or the desktop apps.
+
 
 
 ## 10. Troubleshooting
@@ -352,6 +382,11 @@ Recommendations, in order:
 | LiteLLM UI assets 404 | You are proxying it under a path prefix. Use the dedicated `litellm.blueskyonline.org` vhost; that is why this layout does not reuse the ~40 Vercel rewrites. |
 | Streaming completions arrive all at once | nginx is buffering. The provided `llm` vhost sets `proxy_buffering off` and `proxy_read_timeout 600s`; keep those in the `:443` block certbot generated. |
 | Build killed during `npm run build` on the instance | Out of memory. Build on the workstation with `deploy/push-image.sh`. |
+| Every dashboard page 500s, logs show `AccessDenied` from S3 | `AmazonLightsailInstanceRole` has no S3 permissions and cannot be edited. Set `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` in `deploy/.env.prod` and recreate the `tracker` container. |
+| LiteLLM never binds port 4000; `docker logs` is empty; process sits in `state: D` | Not enough RAM. It needs ~1 GB resident; on a 1 GB instance it thrashes instead of starting. Use the 2 GB plan. |
+| After restoring a snapshot, port 80 answers but 443 times out | Lightsail does not reliably carry firewall rules across snapshot restores. Re-open them: `aws lightsail put-instance-public-ports --instance-name <name> --port-infos file://ports.json` with 22/80/443. |
+| `certbot` renews fine but the site 502s after a reboot | A container did not come back. `docker compose --env-file deploy/.env.prod -f docker-compose.prod.yml up -d` restarts the stack. |
+
 
 ## 11. Known limitation carried over
 
